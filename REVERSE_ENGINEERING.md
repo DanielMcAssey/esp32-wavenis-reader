@@ -1,0 +1,411 @@
+# Wavenis 868 Reverse-Engineering Guide
+
+A phase-by-phase playbook for going from "we have an ESP32 + CC1101 and a Wavenis
+water meter" to "we can decode its telegrams." It says, for each phase, **what you
+need**, **what to do**, **how to know you're done**, and **what we're assuming**.
+
+This is the *how-to* companion to
+[`wavenis_868_technical_reference.md`](wavenis_868_technical_reference.md) (the
+*what-is-known* reference). Section numbers like `§45` point into that document.
+
+## How to read this guide
+
+- **Assumptions are allowed but must be labelled.** Anything not confirmed by a
+  primary source is written as **[ASSUMPTION]** with the reasoning, so it can be
+  tested and thrown away if wrong. A running list is in
+  [§ Assumptions register](#assumptions-register) at the end.
+- Confidence markers mirror the reference doc: **Confirmed**, **Strong inference**,
+  **Profile-specific**, **Secondary claim**, **Unknown**.
+- The three phases match the firmware's staged plan: **A) Discovery →
+  B) Baseband → C) Reader.** Do not skip ahead — each phase produces the evidence
+  the next one consumes.
+
+## The one-paragraph situation
+
+The meter application layer (commands, addressing, counter format) is *substantially
+known* (reference §26–§37). The **proprietary radio baseband is not**: the 868 MHz
+FHSS channel plan, wake-up pattern, sync word, line coding, whitening, interleaver,
+FEC, radio-frame layout and integrity check are all unknown (reference §42–§56). A
+WavePort/WaveCard hides all of that. So reverse-engineering here is **90% a radio/DSP
+problem, 10% a protocol problem.** This guide is mostly about recovering the baseband.
+
+## Equipment
+
+| Item | Role | Priority |
+|---|---|---|
+| ESP32 + CC1101 (this firmware) | On-site narrowband scan + raw capture | Have it |
+| **Wideband SDR** (RTL-SDR, HackRF, etc.) | See all 15 FHSS channels at once; measure deviation/rate; record IQ | **Strongly recommended** (reference §58) |
+| A real 868 MHz **WaveCard/WavePort** | Generate *known-plaintext* transmissions; test mode as a reference tone source | Highest-value artefact (reference §59, §66) |
+| The meter itself, accessible | Trigger/observe transmissions; correlate readings with real water usage | Required |
+
+> **[ASSUMPTION]** The CC1101 alone can carry the project. In reality its
+> single-channel narrowband nature makes catching FHSS bursts a matter of dwell
+> luck; the reference (§58, §65 Blocker 1) recommends an SDR for the hard parts.
+> Treat the CC1101 as the *on-site capture* half and an SDR as the *analysis* half.
+
+---
+
+# Phase A — Passive discovery
+
+**Goal:** find out *whether, where, when and how* the meter transmits, and record
+raw symbols. No decoding yet. Output: burst maps, timing measurements, and raw
+edge/IQ captures for Phase B.
+
+Everything in Phase A is **passive receive only** — no transmission, no risk to the
+meter or the band.
+
+### A0. Bench bring-up
+
+**Need:** firmware flashed, `pio device monitor` open, 868 MHz antenna on the CC1101.
+
+**Do:**
+1. `regs` — confirm the CC1101 answers (non-zero `VERSION`, typically `0x14`). A
+   zero/`0xFF` version means SPI wiring is wrong (usually CS/GDO pins).
+2. `status` — confirm the starting radio hypotheses loaded from `config.h`.
+
+**Done when:** the chip is present and the console responds.
+
+### A1. Find the channels (attacks Blocker 1: the FHSS plan)
+
+**Need:** the meter powered and, ideally, something that makes it transmit (see
+[§ Making the meter talk](#making-the-meter-talk)).
+
+**Do:**
+1. `scan` — sweeps the `config.h` grid (default 868.0–868.6 MHz, 50 kHz step),
+   prints a per-channel noise floor every 5 s and flags `[burst]` events when a
+   channel rises `BURST_MARGIN_DB` above its floor.
+2. Widen if nothing appears: `scan 868.0 870.0 50` (the whole SRD band incl. the
+   869.4–869.65 MHz 500 mW sub-band). Run for hours; log the serial output.
+3. With an **SDR** in parallel, record IQ across the band — one capture shows *all*
+   channels a burst hops across, which the CC1101 cannot.
+
+**Measure / record:** which centre frequencies show bursts, and roughly how many
+distinct channels appear.
+
+> **[ASSUMPTION]** There are 15 channels (Confirmed for the product family, §4) and
+> they fall within 868.0–869.7 MHz. The exact centres and spacing are Unknown
+> (§42); the scan grid is a *search space*, not the answer. **[ASSUMPTION]** channel
+> spacing ≈ 50–100 kHz — an engineering guess from the "50 kHz bandwidth" secondary
+> claim (§40); adjust the step once real bursts are seen.
+
+**Done when:** you have a list of frequencies where the meter reliably shows RF
+energy.
+
+### A2. Characterise burst timing and shape
+
+**Need:** at least one channel from A1.
+
+**Do:**
+1. `listen <freqMHz>` on a hot channel — streams the RSSI envelope (`R <t_ms> <rssi>`
+   lines) and brackets each burst with start/end + duration.
+2. Look for the signatures the host protocol predicts (§10, §11, §58.2):
+   - a ~**1.1 s** repetitive **long wake-up** region;
+   - a shorter data burst right after;
+   - possibly a short (~**50 ms**) wake-up before a response;
+   - a response within ~2 s of a request.
+
+**Measure:** burst durations, gaps, repetition period, and whether energy jumps
+between channels (needs the SDR, or several CC1101 runs on different channels).
+
+> **[ASSUMPTION]** The 1.1 s long / 50 ms short wake-up durations (Confirmed for the
+> WavePort host, §10) apply to *this* endpoint's over-the-air behaviour. Likely, but
+> the meter's autonomous transmissions may differ from host-initiated exchanges.
+
+**Done when:** you can predict when a burst will occur and describe its envelope.
+
+### A3. Capture raw symbols
+
+**Need:** a channel + a rough idea of when bursts happen.
+
+**Do:**
+1. `capture <freqMHz>` — puts the CC1101 in async raw mode and dumps GDO0 edge
+   timings as `E <dt_us> <level>` lines (each is the microseconds since the previous
+   edge and the new pin level). Save the serial log per burst.
+2. Sweep the demod hypotheses and re-capture: `set dev <kHz>`, `set bw <kHz>`,
+   `set rate <ksps>`, `set mod <0..4>` (2-FSK vs GFSK slicing). Widen `bw` first for
+   acquisition — do **not** narrow the receiver from guesses (§40, §44).
+3. Best case: capture the **same** event with the **SDR** as IQ, which preserves
+   soft information (deviation, exact timing) the CC1101's hard slicer throws away.
+
+> **[ASSUMPTION]** The CC1101's async slicer recovers usable symbols without knowing
+> the true deviation/rate. It may not — the discriminator polarity, AFC and slicing
+> threshold are Unknown (§44). If edges look like noise, trust the SDR IQ over the
+> CC1101 slice and come back to the CC1101 once parameters are measured.
+
+**Done when:** you have repeatable raw captures (edge streams and/or IQ) of the same
+burst type, ideally across channels and repeated identical events.
+
+**Phase A exit criteria:** a documented channel list, burst timing, and a library of
+raw captures — including, ideally, *repeated identical transmissions* (§59.4) which
+are gold for isolating fixed vs varying fields.
+
+---
+
+# Phase B — Baseband reconstruction (offline)
+
+**Goal:** turn raw symbols into validated application payload bytes. This is done
+**offline** (Python/GNU Radio on the captures), not on the ESP32 — iteration speed
+matters and you need to try many orderings. Port to firmware only after it works
+(§62).
+
+Work the pipeline in order, but expect to loop back. The true order of
+dewhiten/deinterleave/FEC is Unknown (§60), so **preserve every intermediate
+bitstream** so all orderings can be tested.
+
+### B1. Measure the real GFSK parameters
+
+**Need:** IQ captures (SDR) from A3; CC1101 edge streams as a cross-check.
+
+**Do:** from IQ, measure carrier offset, **FSK deviation** (tone separation / 2),
+**symbol rate** (shortest consistent symbol period), occupied bandwidth, and BT if
+resolvable. Replace the `config.h` hypotheses with measured values.
+
+> **[ASSUMPTION]** ≈9.6 ksym/s, ≈±15 kHz deviation, ≈50 kHz occupied BW (§39–§40,
+> §64). "9600 baud" may be the coded or uncoded rate (§5.1) — measure, don't assume.
+
+**Done when:** a demodulator with the measured settings produces a clean, stable
+symbol stream.
+
+### B2. Line coding and bit slicing
+
+**Do:** decide NRZ vs Manchester/differential; check for data inversion; fix bit
+order within bytes; find the symbol→tone mapping. Produce a clean hard-bit stream
+(and keep soft bits from IQ for FEC later).
+
+> **[ASSUMPTION]** Application values being MSB-first (§30) does **not** imply the
+> radio emits bits MSB-first (§47). Try both polarities and both bit orders.
+
+**Done when:** repeated identical transmissions yield *identical* bit streams after
+this stage (a strong correctness signal).
+
+### B3. Wake-up + sync detection (attacks Blocker 2)
+
+**Do:** in the long-burst region, identify the repeating **wake-up** symbol pattern
+(the ~1.1 s preamble, §45) and the fixed **sync word** that follows it and marks the
+start of framed data (§46). Use the wake-up→data transition seen in A2.
+
+> **[ASSUMPTION]** The wake-up is a simple repeating pattern (e.g. `1010…` or a
+> repeated byte) and is followed by a single fixed sync word shared by request/
+> response (§45–§46). All Unknown — long vs short wake-up may differ only in
+> duration, and sync may depend on PHY config.
+
+**Done when:** you can reliably find packet boundaries by correlating on a candidate
+sync word across many captures.
+
+### B4. Dewhitening
+
+**Do:** if payloads look high-entropy with no visible structure, suspect an LFSR
+whitener. Search common polynomials/seeds; test whether XOR-ing a candidate PN
+sequence makes known bytes (address, command) appear (§48).
+
+> **[ASSUMPTION]** Whitening, if present, is a standard LFSR with a fixed or
+> address/channel/frame-seeded init (§48). Also possible: no whitening at all. A
+> whitened frame will *not* show the meter address in the clear (§48) — so absence of
+> the known address is evidence *for* whitening, not against the capture.
+
+**Done when:** dewhitened frames begin to show recognisable, stable structure.
+
+### B5. Deinterleaving
+
+**Do:** if FEC syndromes (B6) fail everywhere, suspect an interleaver ahead of it.
+Try block/matrix permutations; header and payload may interleave differently (§49).
+
+> **[ASSUMPTION]** Interleaving exists (Confirmed at feature level, §6/§49) and is a
+> block interleaver applied before FEC. Dimensions and permutation are Unknown.
+
+**Done when:** deinterleaved blocks produce a sharp rise in valid FEC syndromes.
+
+### B6. FEC decoding
+
+**Do:** test the secondary **BCH(31,21)** claim (§39): try both bit polarities, all
+31-bit alignments, bit reversal, candidate generator polynomials; watch for a sharp
+increase in valid syndromes at one alignment (§39.1). Use soft bits from IQ if hard
+decoding stalls.
+
+> **[ASSUMPTION]** FEC is **BCH(31,21)** (Secondary claim only, §39/§50). FEC of
+> *some* kind is Confirmed (§6). Generator polynomial, systematic vs not,
+> shortening/puncturing, and whether header/payload use different codes are all
+> Unknown — BCH(31,21) is a *high-value hypothesis to test first*, not a fact.
+
+**Done when:** a consistent code + alignment corrects errors and yields repeatable
+information bits.
+
+### B7. Radio MAC frame + integrity
+
+**Do:** parse the now-clean frame into fields — frame/exchange type, source/dest
+address, length, sequence, relay info, payload, integrity (§51). Find the integrity
+rule: test the known host CRC (reflected, poly `0x8408`, init 0, §20) and other
+CRC-8/16/32 variants over candidate field ranges (§52).
+
+> **[ASSUMPTION]** The 6-byte address (§7–§8) appears in the radio frame in a
+> recognisable position, and the radio integrity check is a CRC-16 — plausibly the
+> same `0x8408` CRC as the host link (§20), but this is **explicitly not** stated to
+> be the radio check (§52). Could equally be a different CRC or a FEC-parity + CRC
+> combination.
+
+**Done when:** frames validate against a *repeatable* integrity rule and carry the
+correct 6-byte meter address — i.e. no per-packet manual fudging (§61 criterion 11).
+
+**Phase B exit criteria:** raw symbols → validated application payload bytes,
+satisfying the multi-check validation list in §61 (repeatable sync, stable length
+rule, valid integrity, valid FEC, correct address, known app command byte). Only then
+is the payload trustworthy.
+
+> **On AES (§38):** do **not** assume encryption. First attempt decode without a key.
+> Only entertain AES if, after *correct* demod + sync + FEC + integrity, payloads are
+> still high-entropy (§38). **[ASSUMPTION]** the target does not encrypt normal
+> readings — supported by the absence of any Wavenis key in configuration docs, but
+> not proven.
+
+---
+
+# Phase C — Application layer + reader firmware
+
+**Goal:** interpret the validated payload as a meter reading and publish it. The
+application layer is the *known* part, so this phase is comparatively quick once
+Phase B lands.
+
+### C1. Parse the application payload
+
+**Need:** validated payloads from Phase B; ideally a reading you can cross-check
+against the mechanical meter.
+
+**Do:** identify the profile and the current-reading layout. The response command
+`0x81` for request `0x01` is strongly supported across profiles (§27–§29, §56), but
+where the 4-byte counter sits differs:
+- Legacy WaveFlow: `0x81` + 2 status bytes + 4-byte counter, MSB-first (§30).
+- Elster AMCO RTM: `0x81` + 23-byte generic header + 4-byte reading(s) (§31).
+
+Correlate the raw counter with the real meter and the configured pulse value before
+trusting units (§30, §56). Preserve unknown status/alarm bytes rather than dropping
+them (§37).
+
+> **[ASSUMPTION]** The TPR11/7 uses `0x01→0x81` with a 4-byte MSB-first counter and
+> *some* header. Which header (WaveFlow 2-byte vs RTM 23-byte), the scaling/pulse
+> factor, sentinel values (e.g. `0x7FFFFFFF`, §31) and exact alarm-bit layout are
+> Unknown for this exact endpoint (§56) — resolve them against a real capture +
+> mechanical reading.
+
+**Do (implement):** fill in `src/wavenis_decoder.{h,cpp}` — `wavenisDecode()` and the
+`WavenisReading` type are already stubbed for exactly this.
+
+### C2. Port the baseband to the ESP32
+
+**Do:** move the *validated* Phase B pipeline into firmware (§62): configure the
+CC1101 with measured GFSK settings, receive in raw/async mode, and do sync /
+deinterleave / FEC / MAC / integrity in software on the MCU — reusing
+`src/wavenis_radio.{h,cpp}`'s capture path as the front end. Keep it off the blocking
+path (the `loop()` non-blocking rule still applies).
+
+> **[ASSUMPTION]** The ESP32 has the headroom to do sync + FEC in software at the
+> real symbol rate. Likely at ~9.6 ksym/s, but if FEC is heavy, buffer bursts (as the
+> capture ring buffer already does) and decode between bursts rather than in real time.
+
+### C3. Publish readings
+
+**Do:** feed decoded `WavenisReading`s into the existing MQTT/HA path. The device
+discovery + diagnostics plumbing in `src/main.cpp` (`addSensor`, `publishDiscovery`,
+`publishDiag`) is reusable — swap the diagnostic sensors for real meter entities
+(total volume, alarms, battery) and add a `publishReading()` alongside `publishDiag()`.
+
+**Phase C exit criteria:** a decoded reading that is monotonic/physically plausible,
+tracks real water usage, decodes consistently across channels, and needs no manual
+per-packet tweaking (§61) — published to Home Assistant.
+
+---
+
+# Cross-cutting topics
+
+## Making the meter talk
+
+A passive receiver only works if something transmits (§57). Possible triggers, in
+rough order of "no extra kit needed" (§16.1, §57):
+- **Periodic autonomous transmission** ("pseudo bubble-up", §16) — just wait and
+  watch; may be minutes to a day apart, or not enabled at all.
+- **Alarms** (low battery, tamper, backflow, §15/§37) — hard to induce safely.
+- **An official utility reader / gateway** passing by and polling — opportunistic.
+- **Your own WavePort** issuing a `0x01` read (§59.1) — the controllable, repeatable
+  option, and the source of *known plaintext*.
+
+> **[ASSUMPTION]** The meter transmits *something* observable without active polling.
+> If hours of `scan` show nothing, the deployment may be poll-only (§16.1), and a
+> reference WavePort becomes necessary rather than optional.
+
+## Known-plaintext leverage (§26, §59)
+
+The most powerful shortcut is a transmission whose bytes you already know:
+- Current-value exchange: request `0x01` → response `0x81 …` (§59.1).
+- Webdyn parameter read: request `10 01 20 01` → response `90 01 20 01 06` (§26, §59.2).
+- Type/firmware: `20→A0`, `28→A8` (§59.3).
+
+Capture these (via a WavePort) *and* the RF simultaneously, then work backwards: the
+known bytes let you distinguish payload from whitening/FEC/framing and find where
+fields land (§59.4). Repeated identical requests reveal which bits are fixed vs
+sequence counters vs channel-dependent whitening.
+
+## Validation discipline (§61)
+
+Never declare success on a plausible-looking counter alone. Require multiple
+independent checks: repeatable sync, stable length rule, valid integrity, valid FEC
+syndromes, correct 6-byte address, known command byte (`0x81`/`0x83`), a
+monotonic/physically-plausible index, consistency across channels and repeats, and
+**no dependence on hand-picked per-packet offsets.**
+
+## Active transmission safety (§63)
+
+Only relevant if/when you move beyond passive receive (e.g. to poll the meter). Then:
+read-only application commands only, low duty cycle, controlled RF power, strict retry
+limits, and ideally a reference WavePort before any self-generated frames. Malformed
+wake-ups/polling can drain the meter battery, interfere with authorised collection, or
+(if a write command is accidentally accepted) change endpoint state. **Do not attempt
+active TX until passive decode is stable** (§62 step 7).
+
+## Legal / regulatory
+
+868 MHz is a licence-exempt SRD band with **duty-cycle and power limits** that vary by
+sub-band and region. Passive receive is unrestricted; any transmission (Phase C active
+reading) must respect local limits. Confirm the rules for your region before
+transmitting.
+
+---
+
+# Assumptions register
+
+Consolidated for quick review — each is a hypothesis to confirm or discard, not a
+fact. Full context is at the inline **[ASSUMPTION]** tags above.
+
+| # | Phase | Assumption | If wrong… |
+|---|---|---|---|
+| 1 | A | CC1101 alone suffices; SDR is optional | Catching/decoding FHSS needs an SDR (§58) |
+| 2 | A1 | 15 channels within 868.0–869.7 MHz | Widen the scan band |
+| 3 | A1 | Channel spacing ≈ 50–100 kHz | Re-derive step from observed bursts |
+| 4 | A2 | 1.1 s / 50 ms wake-up applies over-the-air | Re-measure autonomous burst timing |
+| 5 | A3 | CC1101 async slicer recovers usable symbols | Rely on SDR IQ instead |
+| 6 | B1 | ≈9.6 ksym/s, ±15 kHz dev, 50 kHz BW | Use measured values |
+| 7 | B2 | Radio bit order/polarity ≠ known app MSB-first | Try all combinations |
+| 8 | B3 | Simple repeating wake-up + single fixed sync word | Search richer patterns / per-mode sync |
+| 9 | B4 | Standard LFSR whitening (or none) | Try other seeds / no-whitening path |
+| 10 | B5 | Block interleaver before FEC | Try other dimensions / no interleave |
+| 11 | B6 | FEC = BCH(31,21) | Test other codes; FEC itself is confirmed |
+| 12 | B7 | 6-byte address visible; integrity = CRC-16 (maybe `0x8408`) | Test other CRCs / FEC-parity schemes |
+| 13 | B | No AES on normal readings | Introduce AES only after clean demod still looks random (§38) |
+| 14 | C1 | `0x01→0x81`, 4-byte MSB-first counter, some header | Resolve profile vs real meter reading |
+| 15 | C2 | ESP32 can run sync+FEC at symbol rate | Buffer bursts and decode between them |
+| 16 | Cross | Meter transmits something observable passively | A reference WavePort becomes required |
+
+---
+
+## Quick reference — firmware commands used here
+
+| Command | Phase | Use |
+|---|---|---|
+| `regs` / `status` | A0 | Confirm chip + config |
+| `scan [fStart fEnd step]` | A1 | Find channels / bursts |
+| `listen <freqMHz>` | A2 | Burst timing / envelope |
+| `capture <freqMHz>` | A3 | Raw GDO0 edge capture |
+| `set dev\|bw\|rate\|mod <val>` | A3/B1 | Sweep demod hypotheses |
+| `stop` | any | Return radio to idle |
+
+See [`README.md`](README.md) for the full console and wiring, and
+[`wavenis_868_technical_reference.md`](wavenis_868_technical_reference.md) for the
+underlying evidence.
