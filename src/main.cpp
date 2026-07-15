@@ -15,7 +15,8 @@
 // of a packet stack we drive the CC1101 directly and observe energy / raw
 // symbols. A serial command console drives two discovery modes:
 //   scan / listen  - find where/when the meter transmits (RSSI)
-//   capture        - dump raw GDO0 edges for offline baseband analysis
+//   capture        - RSSI-gated raw GDO0 edges + live bit-sliced hex, for
+//                    offline/on-device baseband analysis
 // See wavenis_868_technical_reference.md for the full picture, and type `help`.
 //
 // Networking is non-blocking and self-healing (WiFi auto-reconnect, bounded
@@ -142,6 +143,7 @@ static const char *modeName() {
     case RadioMode::SCAN:    return "scan";
     case RadioMode::LISTEN:  return "listen";
     case RadioMode::CAPTURE: return "capture";
+    case RadioMode::HUNT:    return "hunt";
     default:                 return "idle";
   }
 }
@@ -193,17 +195,33 @@ static void onBurst(float freqMHz, int rssiDbm, int floorDbm) {
 static void printHelp() {
   Serial.println(F(
     "\nWavenis 868 discovery console:\n"
-    "  scan [fStart fEnd step]   RSSI-sweep a band (MHz MHz kHz); no args = config grid\n"
-    "  listen <freqMHz>          park on one channel, stream the RSSI envelope\n"
-    "  capture <freqMHz>         async raw mode: dump GDO0 edges 'E <dt_us> <level>'\n"
-    "  stop                      stop the active mode (radio idle)\n"
-    "  status                    show chip/mode/radio config\n"
-    "  regs                      dump CC1101 registers\n"
-    "  set dev <kHz>             FSK deviation\n"
-    "  set bw  <kHz>             RX bandwidth\n"
-    "  set rate <ksps>           data/symbol rate\n"
-    "  set mod <0..4>            0=2-FSK 1=GFSK 2=OOK 3=4-FSK 4=MSK\n"
-    "  help                      this text\n"
+    "  scan [fStart fEnd step]        RSSI-sweep a band (MHz MHz kHz); no args = config grid\n"
+    "  listen <freqMHz>               park on one channel, stream the RSSI envelope\n"
+    "  capture <freqMHz> [maxBursts]  async raw mode, RSSI-gated to bursts:\n"
+    "                                   'E <dt_us> <level>' raw GDO0 edges\n"
+    "                                   'H <hex...>'         bit-sliced bytes (rate hypothesis)\n"
+    "                                 maxBursts>0 auto-stops after that many bursts\n"
+    "  hunt [fStart fEnd step] [maxBursts]\n"
+    "                                 scan + capture fused: sweeps like scan, freezes and\n"
+    "                                 captures like capture on burst detect, then resumes\n"
+    "  stop                           stop the active mode (radio idle)\n"
+    "  status                         show chip/mode/radio config\n"
+    "  regs                           dump CC1101 registers\n"
+    "  log                            print the in-RAM burst log (this session)\n"
+    "  log flash                      print the LittleFS-persisted burst log\n"
+    "  log clear                      erase the LittleFS burst log\n"
+    "  set dev <kHz>                  FSK deviation\n"
+    "  set bw  <kHz>                  RX bandwidth\n"
+    "  set rate <ksps>                data/symbol rate\n"
+    "  set mod <0..4>                 0=2-FSK 1=GFSK 2=OOK 3=4-FSK 4=MSK\n"
+    "  set margin <dB>                RSSI margin above noise floor that counts as a burst\n"
+    "  set invert <on|off>            flip GDO0 polarity before bit-slicing\n"
+    "  set code <nrz|manchester|diffmanchester>  line-coding hypothesis for the bit-slicer\n"
+    "  set order <msb|lsb>            bit order used to pack bits into bytes\n"
+    "  set cs <on|off>                hardware carrier-sense (GDO2) as an extra burst trigger\n"
+    "  set edges <on|off>             print raw 'E'/'P' edge lines (off cuts serial volume)\n"
+    "  set verbose <on|off>           toggle heartbeat/floor-table chatter\n"
+    "  help                           this text\n"
     "Radio params are hypotheses - measure and adjust. See the reference doc.\n"));
 }
 
@@ -235,16 +253,54 @@ static void handleCommand(char *line) {
     radio.startListen(a ? atof(a) : WAVENIS_DEFAULT_FREQ_MHZ);
   } else if (!strcmp(cmd, "capture")) {
     char *a = strtok(nullptr, " \t");
-    radio.startCapture(a ? atof(a) : WAVENIS_DEFAULT_FREQ_MHZ);
+    char *b = strtok(nullptr, " \t");
+    radio.startCapture(a ? atof(a) : WAVENIS_DEFAULT_FREQ_MHZ, b ? atoi(b) : 0);
+  } else if (!strcmp(cmd, "hunt")) {
+    char *a = strtok(nullptr, " \t");
+    if (!a) {
+      radio.startHunt(WAVENIS_SCAN_FSTART_MHZ, WAVENIS_SCAN_FEND_MHZ,
+                      WAVENIS_SCAN_STEP_KHZ, 0);
+    } else {
+      char *b = strtok(nullptr, " \t");
+      char *c = strtok(nullptr, " \t");
+      if (!b || !c) { Serial.println("usage: hunt <fStart> <fEnd> <stepKHz> [maxBursts]"); return; }
+      char *d = strtok(nullptr, " \t");
+      radio.startHunt(atof(a), atof(b), atof(c), d ? atoi(d) : 0);
+    }
+  } else if (!strcmp(cmd, "log")) {
+    char *a = strtok(nullptr, " \t");
+    if (!a) radio.printBurstLog();
+    else if (!strcmp(a, "flash")) radio.dumpFlashLog();
+    else if (!strcmp(a, "clear")) radio.clearFlashLog();
+    else Serial.println("usage: log [flash|clear]");
   } else if (!strcmp(cmd, "set")) {
     char *what = strtok(nullptr, " \t");
     char *val  = strtok(nullptr, " \t");
-    if (!what || !val) { Serial.println("usage: set <dev|bw|rate|mod> <value>"); return; }
-    if      (!strcmp(what, "dev"))  radio.setDeviationKHz(atof(val));
-    else if (!strcmp(what, "bw"))   radio.setRxBwKHz(atof(val));
-    else if (!strcmp(what, "rate")) radio.setDataRateKsps(atof(val));
-    else if (!strcmp(what, "mod"))  radio.setModulation((uint8_t)atoi(val));
-    else Serial.println("unknown parameter (dev|bw|rate|mod)");
+    if (!what || !val) {
+      Serial.println("usage: set <dev|bw|rate|mod|margin|invert|code|order|cs|edges|verbose> <value>");
+      return;
+    }
+    if      (!strcmp(what, "dev"))     radio.setDeviationKHz(atof(val));
+    else if (!strcmp(what, "bw"))      radio.setRxBwKHz(atof(val));
+    else if (!strcmp(what, "rate"))    radio.setDataRateKsps(atof(val));
+    else if (!strcmp(what, "mod"))     radio.setModulation((uint8_t)atoi(val));
+    else if (!strcmp(what, "margin"))  radio.setBurstMarginDb(atoi(val));
+    else if (!strcmp(what, "invert"))  radio.setBitInvert(!strcmp(val, "on") || !strcmp(val, "1"));
+    else if (!strcmp(what, "cs"))      radio.setCarrierSense(!strcmp(val, "on") || !strcmp(val, "1"));
+    else if (!strcmp(what, "edges"))   radio.setPrintEdges(!strcmp(val, "on") || !strcmp(val, "1"));
+    else if (!strcmp(what, "verbose")) radio.setVerbose(!strcmp(val, "on") || !strcmp(val, "1"));
+    else if (!strcmp(what, "code")) {
+      if      (!strcmp(val, "nrz"))            radio.setLineCode(LineCode::NRZ);
+      else if (!strcmp(val, "manchester"))     radio.setLineCode(LineCode::MANCHESTER);
+      else if (!strcmp(val, "diffmanchester")) radio.setLineCode(LineCode::DIFF_MANCHESTER);
+      else Serial.println("usage: set code <nrz|manchester|diffmanchester>");
+    }
+    else if (!strcmp(what, "order")) {
+      if      (!strcmp(val, "msb")) radio.setBitOrder(BitOrder::MSB_FIRST);
+      else if (!strcmp(val, "lsb")) radio.setBitOrder(BitOrder::LSB_FIRST);
+      else Serial.println("usage: set order <msb|lsb>");
+    }
+    else Serial.println("unknown parameter (dev|bw|rate|mod|margin|invert|code|order|cs|edges|verbose)");
   } else {
     Serial.printf("unknown command '%s' (type help)\n", cmd);
   }

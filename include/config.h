@@ -26,6 +26,24 @@
 #define CC1101_GDO0 16
 #define CC1101_GDO2 17
 
+// --- External trigger output (Phase A instrumentation) ---
+//  Pulsed high for the duration of a detected burst (CAPTURE/HUNT only) so an
+//  external SDR/logic analyzer can be triggered/time-aligned with this
+//  receiver's own capture (reference doc S58/S66: correlated captures are the
+//  highest-value evidence). Pick a free GPIO for your board; default below
+//  avoids the CC1101 SPI/GDO pins above.
+#define WAVENIS_TRIGGER_PIN 4
+
+// --- Persistent burst log rotation ---
+//  /wavenis_log.txt now carries the full per-burst byte stream (see
+//  wavenis_radio.cpp), so an unattended multi-hour `hunt` session can grow it
+//  without bound. Once it reaches this size the current file is rotated to
+//  /wavenis_log.txt.1 (overwriting any older backup) and a fresh log is
+//  started, so LittleFS never fills up and the write path never starts
+//  failing silently mid-session. `log flash` prints both generations;
+//  `log clear` removes both.
+#define WAVENIS_LOG_MAX_BYTES 131072UL  // 128KB per generation
+
 // ---------------------------------------------------------------------------
 //  Wavenis radio hypotheses (reference §39-§40, §44, §64)
 // ---------------------------------------------------------------------------
@@ -39,6 +57,14 @@
 //  Modulation passed to CC1101 setModulation(): 0=2-FSK, 1=GFSK, 2=ASK/OOK,
 //  3=4-FSK, 4=MSK. Wavenis is GFSK; 2-FSK is a useful fallback for raw slicing.
 #define WAVENIS_MODULATION 1          // GFSK
+//  RSSI margin (dB) above the tracked noise floor that counts as a burst.
+//  Tunable at runtime with `set margin <dB>`; this is just the boot default.
+#define WAVENIS_BURST_MARGIN_DB 8
+//  CC1101 crystal frequency, used only to convert the FREQEST status register
+//  into an approximate Hz offset at burst end (channel-centring aid). Most
+//  868 MHz CC1101 breakout boards use a 26 MHz TCXO - verify against your
+//  specific module if the printed offsets look implausible.
+#define WAVENIS_XTAL_HZ 26000000UL
 
 // ---------------------------------------------------------------------------
 //  Scan grid - the search space for the unknown 15-channel FHSS plan (Blocker 1)

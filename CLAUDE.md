@@ -55,10 +55,25 @@ Type `help` on the serial monitor. Commands:
   Reports per-channel noise floor and RSSI **bursts** (finds *where/when* the meter
   transmits and the ~1.1 s long / 50 ms short wake-up signatures).
 - `listen <freqMHz>` — park on one channel and stream the RSSI envelope of a burst.
-- `capture <freqMHz>` — async raw mode; dumps GDO0 edge timings as `E <dt_us> <level>`
-  lines for offline wake-up/sync/whitening/FEC analysis.
+- `capture <freqMHz> [maxBursts]` — async raw mode; dumps GDO0 edge timings as
+  `E <dt_us> <level>` lines and live bit-sliced hex as `H ..` lines for offline
+  wake-up/sync/whitening/FEC analysis. `maxBursts` (optional) auto-stops after that
+  many bursts; 0/omitted is unbounded.
+- `hunt [fStart fEnd step] [maxBursts]` — scan + capture fused: sweeps the grid like
+  `scan`, freezes and captures edges like `capture` the instant a burst is detected on
+  any channel, then resumes sweeping once the burst ends. Since the FHSS hop plan is
+  unknown, this is what actually catches a burst without knowing which of the 15
+  channels it lands on.
+- `log` — print the in-RAM burst log (this session, per-burst freq/RSSI/duration/edges
+  + first bytes). `log flash` prints the LittleFS-persisted log (survives reboot,
+  for unattended multi-hour monitoring). `log clear` erases the LittleFS log.
 - `stop`, `status`, `regs`, `help`.
 - `set dev|bw|rate|mod <value>` — live-tune the GFSK hypotheses.
+- `set margin <dB>` — RSSI margin above the tracked noise floor that counts as a burst.
+- `set invert <on|off>` — flip GDO0 polarity before bit-slicing.
+- `set code <nrz|manchester>` — line-coding hypothesis used by the bit-slicer.
+- `set verbose <on|off>` — toggle heartbeat/floor-table chatter (burst markers, edge/hex
+  data, histograms, and log output are always printed regardless of this setting).
 
 ## Setup prerequisite
 
