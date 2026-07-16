@@ -69,15 +69,22 @@
 // ---------------------------------------------------------------------------
 //  Scan grid - the search space for the unknown 15-channel FHSS plan (Blocker 1)
 // ---------------------------------------------------------------------------
-//  The exact centre frequencies and hop order are NOT public. This grid sweeps
-//  the 868 MHz SRD band so the RSSI scanner can find where the meter actually
-//  transmits. Widen/narrow FSTART..FEND and STEP from the serial console
-//  (`scan <fStart> <fEnd> <step>`) as evidence accumulates.
-#define WAVENIS_SCAN_FSTART_MHZ 868.0f
-#define WAVENIS_SCAN_FEND_MHZ   868.6f
-#define WAVENIS_SCAN_STEP_KHZ   50.0f
-//  Default "park" frequency for listen/capture until a real channel is found.
-#define WAVENIS_DEFAULT_FREQ_MHZ 868.3f
+//  Candidate 15-channel table (bench-observed burst frequencies, evenly spaced
+//  100 kHz apart 867.569-868.969 MHz) - NOT independently confirmed against a
+//  reference WavePort, so treat these bounds as the current best hypothesis,
+//  not fact. Widen/narrow/shift FSTART..FEND and STEP from the serial console
+//  (`scan <fStart> <fEnd> <step>` / `hunt <fStart> <fEnd> <step>`) if evidence
+//  later suggests this grid is wrong (e.g. bursts consistently land at its
+//  edges rather than centred on a channel).
+//    ch 0: 867.569  ch 1: 867.669  ch 2: 867.769  ch 3: 867.869  ch 4: 867.969
+//    ch 5: 868.069  ch 6: 868.169  ch 7: 868.269  ch 8: 868.369  ch 9: 868.469
+//    ch10: 868.569  ch11: 868.669  ch12: 868.769  ch13: 868.869  ch14: 868.969
+#define WAVENIS_SCAN_FSTART_MHZ 867.569f
+#define WAVENIS_SCAN_FEND_MHZ   868.969f
+#define WAVENIS_SCAN_STEP_KHZ   100.0f
+//  Default "park" frequency for listen/capture: the middle candidate channel
+//  (ch7) until a specific channel is confirmed to carry traffic.
+#define WAVENIS_DEFAULT_FREQ_MHZ 868.269f
 
 // ---------------------------------------------------------------------------
 //  Six-byte Wavenis radio address layout (reference §7-§8) - for Phase B/C

@@ -1315,16 +1315,50 @@ Treat the survey description as conceptual context only.
 profile likely 0x00A3
 ```
 
+**Candidate (bench-observed, this project, not yet independently confirmed):**
+
+A 15-channel, 100 kHz-spaced grid, 867.569-868.969 MHz, derived from RSSI-burst
+locations found with the `hunt`/`scan` instrument in this repo:
+
+| Channel | Candidate frequency |
+| ------: | -------------------: |
+| 0 | 867.569 MHz |
+| 1 | 867.669 MHz |
+| 2 | 867.769 MHz |
+| 3 | 867.869 MHz |
+| 4 | 867.969 MHz |
+| 5 | 868.069 MHz |
+| 6 | 868.169 MHz |
+| 7 | 868.269 MHz |
+| 8 | 868.369 MHz |
+| 9 | 868.469 MHz |
+| 10 | 868.569 MHz |
+| 11 | 868.669 MHz |
+| 12 | 868.769 MHz |
+| 13 | 868.869 MHz |
+| 14 | 868.969 MHz |
+
+**Confidence:** Secondary claim (own bench measurement, not cross-checked
+against a reference WavePort). Consistent with the confirmed "15 channels,
+868 MHz ISM" fact above and with the 50 kHz occupied-bandwidth secondary claim
+(§40) at 100 kHz spacing. Still unconfirmed:
+
+- whether these are the true synthesizer centre frequencies or offset by a
+  fixed error (check `freqErr` reported at burst end - reference the
+  `capture`/`hunt` FREQEST read in `wavenis_radio.cpp`);
+- channel spacing at the edges of the band (only 15 channels observed inside
+  this span - no evidence yet on whether the plan continues outside it);
+- whether all products/power classes (25 mW vs 500 mW) share this table.
+
 **Missing:**
 
-- centre frequency of every channel;
-- channel spacing;
 - occupied bandwidth relative to spacing;
 - band-edge handling;
 - whether all products use the same table;
 - whether 25 mW and 500 mW products use different tables.
 
-Without these values, a narrowband receiver cannot know where to tune.
+Without these values, a narrowband receiver cannot know where to tune with
+certainty - the table above is the current best working hypothesis for that.
 
 ---
 
@@ -1860,6 +1894,7 @@ Use:
 | Bandwidth | 50 kHz candidate | Secondary claim |
 | Deviation | roughly ±15 kHz candidate | Engineering estimate only |
 | AES | possible family capability; target use unproven | Secondary/unknown |
+| Channel plan | 15 ch, 100 kHz spacing, 867.569-868.969 MHz (see §42) | Secondary claim (own bench measurement) |
 
 ---
 
@@ -1868,10 +1903,14 @@ Use:
 ### Blocker 1 — FHSS plan
 
 ```text
-channel frequencies + hop sequence + timing
+channel frequencies (candidate found, see §42) + hop sequence + timing
 ```
 
-Without it, a narrowband implementation cannot reliably receive complete exchanges.
+Channel centre frequencies now have a bench-observed candidate (§42); hop
+order and dwell/hop timing are still unknown. Without the latter, a
+narrowband implementation still cannot reliably follow one exchange across
+hops - it can only catch whichever channel a burst happens to land on
+(exactly what `hunt` does today).
 
 ### Blocker 2 — Wake-up and sync symbols
 

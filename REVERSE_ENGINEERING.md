@@ -71,25 +71,33 @@ meter or the band.
 [§ Making the meter talk](#making-the-meter-talk)).
 
 **Do:**
-1. `scan` — sweeps the `config.h` grid (default 868.0–868.6 MHz, 50 kHz step),
-   prints a per-channel noise floor every 5 s and flags `[burst]` events when a
-   channel rises `BURST_MARGIN_DB` above its floor.
-2. Widen if nothing appears: `scan 868.0 870.0 50` (the whole SRD band incl. the
-   869.4–869.65 MHz 500 mW sub-band). Run for hours; log the serial output.
-3. With an **SDR** in parallel, record IQ across the band — one capture shows *all*
+1. `scan` — sweeps the `config.h` grid, prints a per-channel noise floor every 5 s
+   and flags `[burst]` events when a channel rises `BURST_MARGIN_DB` above its floor.
+2. Prefer `hunt` over plain `scan` once you're past the very first "is anything here
+   at all" check: it sweeps the same grid but freezes and starts a raw capture the
+   instant a burst is detected (see A3), so one session gets you the channel *and*
+   the raw symbols in one pass instead of two.
+3. Widen if nothing appears: `scan 868.0 870.0 50` (the whole SRD band incl. the
+   869.4–869.65 MHz 500 mW sub-band). Run for hours; `log flash` survives a reboot,
+   so an unattended multi-hour `hunt`/`scan` session isn't wasted if you're not
+   watching.
+4. With an **SDR** in parallel, record IQ across the band — one capture shows *all*
    channels a burst hops across, which the CC1101 cannot.
 
 **Measure / record:** which centre frequencies show bursts, and roughly how many
 distinct channels appear.
 
-> **[ASSUMPTION]** There are 15 channels (Confirmed for the product family, §4) and
-> they fall within 868.0–869.7 MHz. The exact centres and spacing are Unknown
-> (§42); the scan grid is a *search space*, not the answer. **[ASSUMPTION]** channel
-> spacing ≈ 50–100 kHz — an engineering guess from the "50 kHz bandwidth" secondary
-> claim (§40); adjust the step once real bursts are seen.
+> **[ASSUMPTION]** There are 15 channels (Confirmed for the product family, §4).
+> **Candidate table found** (own bench measurement, reference §42): a uniform
+> 100 kHz grid, 867.569–868.969 MHz — this is now the `config.h` default `scan`/
+> `hunt` grid, but it's still Secondary-claim confidence (not cross-checked against
+> a reference WavePort). If bursts start landing consistently at the edges of a
+> channel rather than centred on it, check the `freqErr` value printed at burst end
+> (`wavenis_radio.cpp`, FREQEST-based) before assuming the table itself is wrong.
 
 **Done when:** you have a list of frequencies where the meter reliably shows RF
-energy.
+energy — done for the candidate table above; the remaining gap here is *hop order/
+timing*, not the frequencies themselves.
 
 ### A2. Characterise burst timing and shape
 
@@ -107,6 +115,12 @@ energy.
 **Measure:** burst durations, gaps, repetition period, and whether energy jumps
 between channels (needs the SDR, or several CC1101 runs on different channels).
 
+`hunt` also records duration/edge-count per burst in its log (see A3/`log`), so if
+you ran `hunt` for A1 you may already have enough timing data here without a
+separate `listen` pass — treat `listen` as the tool for eyeballing envelope *shape*
+live, and `log`/`log flash` as the tool for reviewing timing across many bursts
+after the fact.
+
 > **[ASSUMPTION]** The 1.1 s long / 50 ms short wake-up durations (Confirmed for the
 > WavePort host, §10) apply to *this* endpoint's over-the-air behaviour. Likely, but
 > the meter's autonomous transmissions may differ from host-initiated exchanges.
@@ -118,13 +132,36 @@ between channels (needs the SDR, or several CC1101 runs on different channels).
 **Need:** a channel + a rough idea of when bursts happen.
 
 **Do:**
-1. `capture <freqMHz>` — puts the CC1101 in async raw mode and dumps GDO0 edge
-   timings as `E <dt_us> <level>` lines (each is the microseconds since the previous
-   edge and the new pin level). Save the serial log per burst.
-2. Sweep the demod hypotheses and re-capture: `set dev <kHz>`, `set bw <kHz>`,
-   `set rate <ksps>`, `set mod <0..4>` (2-FSK vs GFSK slicing). Widen `bw` first for
-   acquisition — do **not** narrow the receiver from guesses (§40, §44).
-3. Best case: capture the **same** event with the **SDR** as IQ, which preserves
+1. `capture <freqMHz> [maxBursts]` — puts the CC1101 in async raw mode and dumps
+   GDO0 edge timings as `E <dt_us> <level>` lines (microseconds since the previous
+   edge + the new pin level), plus `P ..` lines replaying the pre-trigger ring (the
+   edges just before detection latency caught the burst — recovers the true onset,
+   which is exactly where a wake-up pattern needs to be found). `maxBursts>0`
+   auto-stops the session after that many bursts instead of running forever.
+2. Or use `hunt [fStart fEnd step] [maxBursts]` to fold A1+A3 into one session: it
+   sweeps like `scan` but freezes and captures like `capture` the instant a burst
+   is detected on *any* channel, then resumes sweeping — the only way to reliably
+   catch a burst without already knowing which of the 15 channels it lands on
+   (the FHSS hop plan is still unknown, §43).
+3. Live bit-slicer: both modes also print `H <hex...>` lines — bytes reconstructed
+   at the current rate/line-code/bit-order hypothesis. Sweep hypotheses **live**
+   without recapturing: `set dev <kHz>`, `set bw <kHz>`, `set rate <ksps>`,
+   `set mod <0..4>` (2-FSK vs GFSK), `set code <nrz|manchester|diffmanchester>`,
+   `set invert <on|off>`, `set order <msb|lsb>`. Widen `bw` first for acquisition —
+   do **not** narrow the receiver from guesses (§40, §44). `set margin <dB>` tunes
+   how far above the noise floor counts as a burst if detection is too eager/lazy;
+   `set cs <on|off>` toggles the CC1101's hardware carrier-sense (GDO2) as a
+   lower-latency extra trigger alongside the RSSI gate.
+4. `log` (RAM, this session) / `log flash` (LittleFS, survives reboot) print every
+   captured burst's freq/RSSI/duration/edge-count **and its full bit-sliced byte
+   stream** — not just a live-scroll preview, so a long unattended `hunt` still
+   leaves evidence behind even if nobody was watching. `log clear` erases the
+   flash copy. `set edges <on|off>` cuts live `E`/`P` serial volume if you only
+   need the `log` summary, not the raw stream, for a given run.
+5. If you have a companion SDR/logic analyzer, wire it to `WAVENIS_TRIGGER_PIN`
+   (`config.h`) — it's pulsed high for the exact duration of every detected burst
+   in `capture`/`hunt`, so the two captures can be time-aligned after the fact.
+6. Best case: capture the **same** event with the **SDR** as IQ, which preserves
    soft information (deviation, exact timing) the CC1101's hard slicer throws away.
 
 > **[ASSUMPTION]** The CC1101's async slicer recovers usable symbols without knowing
@@ -137,7 +174,10 @@ burst type, ideally across channels and repeated identical events.
 
 **Phase A exit criteria:** a documented channel list, burst timing, and a library of
 raw captures — including, ideally, *repeated identical transmissions* (§59.4) which
-are gold for isolating fixed vs varying fields.
+are gold for isolating fixed vs varying fields. The `log flash` burst log is a
+ready-made copy of this library (freq/RSSI/duration/edges + full byte stream per
+burst) — pull it (`log flash`) before moving to Phase B so nothing is lost when the
+board resets.
 
 ---
 
@@ -377,8 +417,8 @@ fact. Full context is at the inline **[ASSUMPTION]** tags above.
 | # | Phase | Assumption | If wrong… |
 |---|---|---|---|
 | 1 | A | CC1101 alone suffices; SDR is optional | Catching/decoding FHSS needs an SDR (§58) |
-| 2 | A1 | 15 channels within 868.0–869.7 MHz | Widen the scan band |
-| 3 | A1 | Channel spacing ≈ 50–100 kHz | Re-derive step from observed bursts |
+| 2 | A1 | 15 channels, 867.569–868.969 MHz, 100 kHz spacing (candidate table, §42) | Widen/shift the scan band; check `freqErr` for a systematic offset |
+| 3 | A1 | Hop order/dwell timing unknown even though centre frequencies are candidate-known | `hunt` catches bursts without needing this; still blocks reconstructing one exchange across hops |
 | 4 | A2 | 1.1 s / 50 ms wake-up applies over-the-air | Re-measure autonomous burst timing |
 | 5 | A3 | CC1101 async slicer recovers usable symbols | Rely on SDR IQ instead |
 | 6 | B1 | ≈9.6 ksym/s, ±15 kHz dev, 50 kHz BW | Use measured values |
@@ -401,9 +441,14 @@ fact. Full context is at the inline **[ASSUMPTION]** tags above.
 |---|---|---|
 | `regs` / `status` | A0 | Confirm chip + config |
 | `scan [fStart fEnd step]` | A1 | Find channels / bursts |
+| `hunt [fStart fEnd step] [maxBursts]` | A1/A3 | Scan + capture fused — catches a burst without knowing which channel it's on |
 | `listen <freqMHz>` | A2 | Burst timing / envelope |
-| `capture <freqMHz>` | A3 | Raw GDO0 edge capture |
-| `set dev\|bw\|rate\|mod <val>` | A3/B1 | Sweep demod hypotheses |
+| `capture <freqMHz> [maxBursts]` | A3 | Raw GDO0 edge capture (`E`/`P` lines) + live bit-sliced hex (`H` lines) |
+| `log` / `log flash` / `log clear` | A3 | Review/persist per-burst freq/RSSI/duration/edges + full byte stream |
+| `set dev\|bw\|rate\|mod <val>` | A3/B1 | Sweep GFSK demod hypotheses |
+| `set code <nrz\|manchester\|diffmanchester>` / `set invert` / `set order <msb\|lsb>` | A3/B2 | Sweep line-coding hypotheses live |
+| `set margin <dB>` / `set cs <on\|off>` | A3 | Tune burst detection sensitivity/latency |
+| `set edges <on\|off>` / `set verbose <on\|off>` | A3 | Cut serial volume on long/unattended runs |
 | `stop` | any | Return radio to idle |
 
 See [`README.md`](README.md) for the full console and wiring, and
