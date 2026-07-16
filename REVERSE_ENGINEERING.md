@@ -43,6 +43,62 @@ problem, 10% a protocol problem.** This guide is mostly about recovering the bas
 > luck; the reference (§58, §65 Blocker 1) recommends an SDR for the hard parts.
 > Treat the CC1101 as the *on-site capture* half and an SDR as the *analysis* half.
 
+## SDR quick-start: rtl_433
+
+[`rtl_433`](https://github.com/merbanan/rtl_433) is the fastest path to the SDR
+half of this project if you have an RTL-SDR (or another SDR it supports). Wavenis
+is **not** one of its built-in decoders — it's a GFSK meter protocol, not one of
+the OOK sensor protocols in its decode table — so the useful pieces here are its
+**generic pulse analyzer** and **raw IQ auto-recorder**, not its decoded output.
+Install: `apt install rtl-433` (Debian/Ubuntu), `brew install rtl_433` (macOS), or
+build from source per the project README (Windows).
+
+**See what's actually on the band, no decoder needed:**
+
+```bash
+rtl_433 -f 868.3M -s 1024k -R 0 -A
+```
+
+- `-f 868.3M` centres on the candidate 15-channel grid (§42, 867.569–868.969 MHz).
+  A stock RTL-SDR's ~2 MHz of usable bandwidth easily covers that whole 1.4 MHz
+  span in **one** capture — the "see all 15 channels at once" advantage the CC1101
+  can't match (§58).
+- `-R 0` disables every built-in protocol decoder (none apply to Wavenis) so
+  rtl_433 only does pulse detection/analysis — quieter output, less wasted CPU.
+- `-A` is the pulse analyzer: for every detected burst it prints a modulation
+  guess (OOK vs FSK), pulse/gap widths, and an FSK deviation estimate — a fast
+  sanity check against the `config.h` deviation/rate hypotheses (§39–§40) without
+  writing any decode code yet.
+
+**Auto-record every burst as raw IQ (feeds A1/A3's capture library):**
+
+```bash
+rtl_433 -f 868.3M -s 1024k -R 0 -S all -M time:iso -M level
+```
+
+- `-S all` saves a timestamped `.cu8` IQ file every time a pulse train crosses
+  squelch — a hands-off way to build the "library of raw captures, ideally
+  *repeated identical transmissions*" the Phase A exit criteria wants (§59.4),
+  without babysitting a terminal for hours.
+- `-M time:iso -M level` timestamps and RSSI-tags each detection in the console
+  log. Run this **at the same time** as the ESP32's `hunt` (or wire a shared
+  trigger to `WAVENIS_TRIGGER_PIN`, see A3) so a burst appearing in both logs at
+  the same wall-clock time can be matched up and cross-checked.
+
+**Replay a saved capture offline** (no hardware needed, e.g. to re-check after
+tuning analysis settings):
+
+```bash
+rtl_433 -r gYYYYMMDD_HHMMSS-f868300000.CS16.cu8 -R 0 -A
+```
+
+**Feeding IQ into Phase B:** `.cu8` files are raw 8-bit unsigned I/Q pairs — load
+them into GNU Radio, Python (`numpy.fromfile(path, dtype=np.uint8)`, then subtract
+127.5 and pair into complex samples), or a spectrogram viewer like `inspectrum` to
+do the actual deviation/symbol-rate/BT measurement B1 needs. `rtl_433 -A`'s
+printed estimates are a fast sanity check, not a substitute for that offline
+measurement.
+
 ---
 
 # Phase A — Passive discovery
@@ -82,7 +138,9 @@ meter or the band.
    so an unattended multi-hour `hunt`/`scan` session isn't wasted if you're not
    watching.
 4. With an **SDR** in parallel, record IQ across the band — one capture shows *all*
-   channels a burst hops across, which the CC1101 cannot.
+   channels a burst hops across, which the CC1101 cannot. `rtl_433 -A` (see
+   [§ SDR quick-start: rtl_433](#sdr-quick-start-rtl_433)) is the fastest way to
+   confirm energy in the band without writing any capture code first.
 
 **Measure / record:** which centre frequencies show bursts, and roughly how many
 distinct channels appear.
@@ -163,6 +221,8 @@ after the fact.
    in `capture`/`hunt`, so the two captures can be time-aligned after the fact.
 6. Best case: capture the **same** event with the **SDR** as IQ, which preserves
    soft information (deviation, exact timing) the CC1101's hard slicer throws away.
+   `rtl_433 -S all` ([§ SDR quick-start: rtl_433](#sdr-quick-start-rtl_433)) auto-saves
+   a `.cu8` file per burst, unattended.
 
 > **[ASSUMPTION]** The CC1101's async slicer recovers usable symbols without knowing
 > the true deviation/rate. It may not — the discriminator polarity, AFC and slicing
@@ -194,7 +254,9 @@ bitstream** so all orderings can be tested.
 
 ### B1. Measure the real GFSK parameters
 
-**Need:** IQ captures (SDR) from A3; CC1101 edge streams as a cross-check.
+**Need:** IQ captures (SDR) from A3 — `.cu8` files from `rtl_433 -S all`
+([§ SDR quick-start: rtl_433](#sdr-quick-start-rtl_433)) or equivalent; CC1101 edge
+streams as a cross-check.
 
 **Do:** from IQ, measure carrier offset, **FSK deviation** (tone separation / 2),
 **symbol rate** (shortest consistent symbol period), occupied bandwidth, and BT if
