@@ -8,3 +8,8 @@ include/secrets.h
 *.db-shm
 *.db-wal
 .tokensave/
+*.cu8
+analysis/tests/__pycache__/
+analysis/wavenis_analysis/__pycache__/
+analysis/.venv/
+analysis/.pytest_cache/
